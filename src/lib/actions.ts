@@ -16,6 +16,8 @@ import {
   StoredOrder,
   StoredEnquiry,
 } from "./order-storage";
+import { hashPassword, verifyPassword } from "./auth";
+import { getStoredAdminAuth, saveAdminAuthToStore } from "./admin-auth-store";
 
 // In-session mutable settings configuration
 let GLOBAL_CONFIG: Record<string, string> = {
@@ -33,22 +35,60 @@ let GLOBAL_CONFIG: Record<string, string> = {
 // ADMIN AUTHENTICATION ACTIONS
 // ==========================================
 
+const ALLOWED_ADMIN_EMAILS = [
+  "admin",
+  "admin@harshildryfruits.com",
+  "admin@shubhmewa.com",
+];
+
+async function getActiveAdminPasswordHash(): Promise<string | null> {
+  const stored = getStoredAdminAuth();
+  if (stored?.passwordHash) {
+    return stored.passwordHash;
+  }
+
+  if (isDbActive()) {
+    try {
+      const setting = await prisma.websiteSetting.findUnique({
+        where: { key: "admin_password_hash" },
+      });
+      if (setting?.value && setting.value.includes(":")) {
+        saveAdminAuthToStore({
+          passwordHash: setting.value,
+          updatedAt: setting.updatedAt.toISOString(),
+        });
+        return setting.value;
+      }
+    } catch (e) {
+      console.error("Failed to fetch admin password hash from Prisma:", e);
+    }
+  }
+
+  return null;
+}
+
+async function verifyAdminPassword(password: string): Promise<boolean> {
+  const storedHash = await getActiveAdminPasswordHash();
+  if (storedHash) {
+    return verifyPassword(password, storedHash);
+  }
+  const defaultPassword = process.env.ADMIN_PASSWORD || "admindryfruit";
+  return password === defaultPassword;
+}
+
 export async function adminLogin(prevState: any, formData: FormData) {
-  const email = formData.get("email") as string;
-  const password = formData.get("password") as string;
+  const rawEmail = (formData.get("email") as string) || "";
+  const email = rawEmail.trim().toLowerCase();
+  const password = (formData.get("password") as string) || "";
 
   if (!email || !password) {
     return { error: "Please enter both email and password." };
   }
 
-  const demoPassword = "admindryfruit";
+  const isAllowedUser = ALLOWED_ADMIN_EMAILS.includes(email);
+  const isValidPassword = isAllowedUser ? await verifyAdminPassword(password) : false;
 
-  if (
-    (email === "admin" ||
-      email === "admin@harshildryfruits.com" ||
-      email === "admin@shubhmewa.com") &&
-    password === demoPassword
-  ) {
+  if (isAllowedUser && isValidPassword) {
     const cookieStore = await cookies();
     cookieStore.set("admin_session", email, {
       httpOnly: true,
@@ -61,6 +101,111 @@ export async function adminLogin(prevState: any, formData: FormData) {
   }
 
   return { error: "Invalid email or password." };
+}
+
+export async function changeAdminPassword(data: {
+  currentPassword: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<{ success: boolean; message?: string; error?: string }> {
+  const session = await getAdminSession();
+  if (!session) {
+    return { success: false, error: "Session expired. Please log in again." };
+  }
+
+  const currentPassword = data.currentPassword || "";
+  const newPassword = data.newPassword || "";
+  const confirmPassword = data.confirmPassword || "";
+
+  if (!currentPassword || !newPassword || !confirmPassword) {
+    return { success: false, error: "Please fill in all password fields." };
+  }
+
+  if (newPassword.length < 6) {
+    return { success: false, error: "New password must be at least 6 characters long." };
+  }
+
+  if (newPassword !== confirmPassword) {
+    return { success: false, error: "New password and confirmation do not match." };
+  }
+
+  if (newPassword === currentPassword) {
+    return { success: false, error: "New password must be different from your current password." };
+  }
+
+  const isCurrentValid = await verifyAdminPassword(currentPassword);
+  if (!isCurrentValid) {
+    return { success: false, error: "Current password is incorrect." };
+  }
+
+  const passwordHash = hashPassword(newPassword);
+  const updatedAt = new Date().toISOString();
+
+  saveAdminAuthToStore({
+    passwordHash,
+    updatedAt,
+    updatedBy: session.email,
+  });
+
+  if (isDbActive()) {
+    try {
+      await prisma.websiteSetting.upsert({
+        where: { key: "admin_password_hash" },
+        update: { value: passwordHash, group: "SECURITY" },
+        create: { key: "admin_password_hash", value: passwordHash, group: "SECURITY" },
+      });
+
+      await prisma.adminUser.updateMany({
+        where: { email: { in: ALLOWED_ADMIN_EMAILS } },
+        data: { passwordHash },
+      });
+    } catch (e) {
+      console.error("Failed to persist password hash to Prisma (saved in local/tmp store):", e);
+    }
+  }
+
+  return {
+    success: true,
+    message: "Admin password updated successfully! Use your new password on next login.",
+  };
+}
+
+export async function getAdminPasswordMetadata(): Promise<{
+  isCustomPasswordSet: boolean;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}> {
+  const stored = getStoredAdminAuth();
+  if (stored) {
+    return {
+      isCustomPasswordSet: true,
+      updatedAt: stored.updatedAt || null,
+      updatedBy: stored.updatedBy || null,
+    };
+  }
+
+  if (isDbActive()) {
+    try {
+      const setting = await prisma.websiteSetting.findUnique({
+        where: { key: "admin_password_hash" },
+      });
+      if (setting?.value) {
+        return {
+          isCustomPasswordSet: true,
+          updatedAt: setting.updatedAt.toISOString(),
+          updatedBy: null,
+        };
+      }
+    } catch (e) {
+      console.error("Failed to read admin password metadata:", e);
+    }
+  }
+
+  return {
+    isCustomPasswordSet: false,
+    updatedAt: null,
+    updatedBy: null,
+  };
 }
 
 export async function adminLogout() {
@@ -601,7 +746,9 @@ export async function getPublicSettings() {
       const dbSettings = await prisma.websiteSetting.findMany();
       const settingsMap = { ...GLOBAL_CONFIG };
       dbSettings.forEach((s) => {
-        settingsMap[s.key] = s.value;
+        if (s.key !== "admin_password_hash") {
+          settingsMap[s.key] = s.value;
+        }
       });
       return settingsMap;
     } catch (e) {

@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Menu, X, LogOut, LayoutDashboard, ShoppingCart, FolderPlus, HelpCircle, Settings, Tag, FileText } from "lucide-react";
+import { Menu, X, LogOut, LayoutDashboard, ShoppingCart, FolderPlus, HelpCircle, Settings, Tag, FileText, KeyRound } from "lucide-react";
 import { adminLogout } from "@/lib/actions";
 
 interface AdminLayoutClientProps {
@@ -26,6 +26,7 @@ export default function AdminLayoutClient({
     { label: "Categories CRUD", href: "/admin/categories", icon: Settings },
     { label: "Manage Coupons", href: "/admin/coupons", icon: Tag },
     { label: "CMS Settings", href: "/admin/content", icon: FileText },
+    { label: "Change Password", href: "/admin/password", icon: KeyRound },
   ];
 
   return (
